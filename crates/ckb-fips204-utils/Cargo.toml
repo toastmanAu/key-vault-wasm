@@ -16,9 +16,21 @@ ckb-vm = ["ckb-std", "ckb-gen-types", "ckb-rust-std", "molecule"]
 verifying = []
 # Wallet-side signing — std-only (HKDF + format!()).
 signing = ["std", "verifying", "hkdf", "sha2", "zeroize"]
+# Host-side CighashAll byte-stream generator mirroring the on-chain streamer
+# in `ckb_tx_message_all_in_ckb_vm`. Takes a resolved tx + witnesses directly
+# and produces the identical stream the on-chain version produces from
+# CKB-VM syscalls. Enables sign/verify round-trip tests without running the
+# signer inside ckb-testtool. std-only (uses std::io::Write).
+host-hashing = ["std", "dep:ckb-types"]
 
 [dependencies]
-ckb-hash = { version = "0.200.0", default-features = false }
+# ckb-hash: select the `ckb-contract` feature explicitly so we get the
+# no_std-friendly blake2b-ref backend on every target (contract, host,
+# wasm32). Without an explicit feature, default-features=false leaves the
+# crate without any blake2b implementation and builds fail with
+# "unresolved import `blake2b_rs`". blake2b-ref is pure Rust, works
+# everywhere, matches the CKB default hash byte-for-byte.
+ckb-hash = { version = "0.200.0", default-features = false, features = ["ckb-contract"] }
 fips204 = { version = "0.4.6", default-features = false, features = [
     "ml-dsa-44",
     "ml-dsa-65",
@@ -35,3 +47,6 @@ ckb-std = { version = "0.17.1", optional = true }
 ckb-gen-types = { version = "0.200.0-rc1", default-features = false, optional = true }
 ckb-rust-std = { version = "1.0.0", optional = true }
 molecule = { version = "0.8", default-features = false, optional = true }
+
+# host-hashing-feature deps
+ckb-types = { version = "1.1.0", optional = true }

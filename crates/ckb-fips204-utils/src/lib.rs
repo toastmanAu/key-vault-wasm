@@ -62,6 +62,12 @@ pub mod signing;
 #[cfg(feature = "ckb-vm")]
 pub mod ckb_tx_message_all_in_ckb_vm;
 
+// Host-side CighashAll streamer — byte-identical mirror of the on-chain
+// version above, taking a resolved tx + witnesses instead of CKB-VM syscalls.
+// Gated behind `host-hashing` so no_std contract builds don't link ckb-types.
+#[cfg(feature = "host-hashing")]
+pub mod ckb_tx_message_all_host;
+
 use ckb_hash::{Blake2b, Blake2bBuilder};
 
 // ── parameter ids ─────────────────────────────────────────────────────────────
