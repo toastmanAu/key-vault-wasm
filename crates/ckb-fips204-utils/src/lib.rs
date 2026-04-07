@@ -152,6 +152,30 @@ impl Hasher {
     }
 }
 
+// ── io::Write impls for streaming CighashAll into the hasher ─────────────────
+
+#[cfg(feature = "ckb-vm")]
+impl ckb_rust_std::io::Write for Hasher {
+    fn write(&mut self, data: &[u8]) -> Result<usize, ckb_rust_std::io::Error> {
+        self.0.update(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> Result<(), ckb_rust_std::io::Error> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "signing")]
+impl std::io::Write for Hasher {
+    fn write(&mut self, data: &[u8]) -> Result<usize, std::io::Error> {
+        self.0.update(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+}
+
 // ── domain separator ──────────────────────────────────────────────────────────
 
 /// FIPS-204 context string passed through `build_fips204_final_message`.
