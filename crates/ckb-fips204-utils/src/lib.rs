@@ -217,8 +217,19 @@ pub const fn lengths(param_id: ParamId) -> (usize, usize, usize) {
 pub const LOCK_ARGS_LEN: usize = 37;
 
 /// Construct the 37-byte v2 lock args from a pubkey.
+///
+/// The pubkey is hashed with the domain-separated
+/// [`Hasher::script_args_hasher`] (personalisation `b"ckb-mldsa-sct"`) — NOT
+/// with the default CKB personal. The on-chain lock script re-computes the
+/// same hash during verification, so any divergence between signer-side
+/// `lock_args()` and on-chain `Hasher::script_args_hasher()` would be
+/// silently observed as a [`Error::PubkeyHashMismatch`] at spend time.
 pub fn lock_args(param_id: ParamId, pubkey: &[u8]) -> [u8; LOCK_ARGS_LEN] {
-    let pk_hash = ckb_hash::blake2b_256(pubkey);
+    let pk_hash = {
+        let mut h = Hasher::script_args_hasher();
+        h.update(pubkey);
+        h.hash()
+    };
     let mut args = [0u8; LOCK_ARGS_LEN];
     args[0] = 0x80; // multisig header marker
     args[1] = 0x01; // require_first_n
