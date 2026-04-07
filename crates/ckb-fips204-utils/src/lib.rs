@@ -1,134 +1,231 @@
-//! CKB ML-DSA-65 (FIPS 204) utilities for QuantumPurse key-vault-wasm.
+//! CKB ML-DSA (FIPS 204) utilities — SPHINCS+ structural parallel.
 //!
-//! # Lock script args layout (36 bytes)
-//!   [0]    version   = 0x01
-//!   [1]    algo_id   = 0x02  (ML-DSA)
-//!   [2]    param_id  = 0x02  (ML-DSA-65)
-//!   [3]    reserved  = 0x00
-//!   [4-35] blake2b_256(pubkey)
+//! This crate mirrors the module layout of `ckb-fips205-utils` so the same
+//! transaction-digest pipeline (`ckb_tx_message_all` → personalised blake2b →
+//! FIPS-204 final-message wrapper → signature verify) can be reused unchanged
+//! across signer, verifier, and on-chain lock script.
 //!
-//! # Witness lock field: Molecule-encoded MldsaWitness table (5305 bytes)
-//!   version | algo_id | param_id | flags | pubkey (1952 B) | signature (3309 B)
+//! ## Module layout
 //!
-//! # Signing message
-//!   msg = blake2b_256("CKB-MLDSA-LOCK" || tx_hash)   [32 bytes]
-//!   ctx = b"CKB-MLDSA-LOCK"                           [14 bytes]
-//!   Passed to ML-DSA sign/verify as (msg, ctx).
+//! - `lib.rs` — `ParamId`, `Hasher` (personalised blake2b), flag packing,
+//!   single-sig layout helpers.
+//! - `verifying.rs` — `ParamId` → `fips204::ml_dsa_{44,65,87}::verify`.
+//! - `message.rs` — `build_fips204_final_message(algo, msg, ctx)` per FIPS-204 §5.4.
+//! - `ckb_tx_message_all_in_ckb_vm.rs` — streamed CighashAll, copied verbatim
+//!   from `ckb-fips205-utils` (algorithm-agnostic).
+//! - `signing.rs` — wallet-side signer using the same digest pipeline.
+//!
+//! ## Lock args layout (37 bytes, single-sig v2)
+//!
+//! ```text
+//! [0]    0x80              multisig header marker (extension point for k-of-n)
+//! [1]    0x01              require_first_n
+//! [2]    0x01              threshold
+//! [3]    0x01              pubkey count
+//! [4]    flag              (param_id << 1) | 0    // 0 = no embedded sig in args
+//! [5..37] blake2b_256(pk)  32-byte public key hash
+//! ```
+//!
+//! The first five bytes match the SPHINCS+ single-sign prefix exactly, so a
+//! future unified multisig walker can parse both algorithms without branching
+//! on the args prefix itself.
+//!
+//! ## Witness lock layout (single-sig v2)
+//!
+//! ```text
+//! [0]             flag              (param_id << 1) | 1  // 1 = has signature
+//! [1..1+PK]       pubkey            param-id-dependent length
+//! [1+PK..]        signature         param-id-dependent length
+//! ```
+//!
+//! ## Signing message pipeline
+//!
+//! ```text
+//! digest = blake2b_personal("ckb-mldsa-msg", ckb_tx_message_all(tx))
+//! final  = build_fips204_final_message(HashAlgorithm::None, digest, Some(DOMAIN))
+//! verify = ml_dsa_N::verify(pk, final, sig, &[])   // ctx empty: baked into final
+//! ```
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+#[cfg(not(feature = "std"))]
+extern crate alloc;
+
+pub mod message;
+pub mod verifying;
+
+#[cfg(feature = "signing")]
 pub mod signing;
 
-// ── sizes ─────────────────────────────────────────────────────────────────────
+// CighashAll streamer — only meaningful in a CKB VM context. Gated so the
+// `signing` feature build (targeting wasm32 / host) doesn't try to link it.
+#[cfg(feature = "ckb-vm")]
+pub mod ckb_tx_message_all_in_ckb_vm;
 
-/// ML-DSA-65 public key length in bytes (FIPS 204 fixed parameter)
-pub const PUBKEY_LEN: usize = 1952;
-/// ML-DSA-65 signature length in bytes (FIPS 204 fixed parameter)
-pub const SIG_LEN: usize = 3309;
-/// ML-DSA-65 secret key length in bytes (FIPS 204 fixed parameter)
-pub const SK_LEN: usize = 4032;
+use ckb_hash::{Blake2b, Blake2bBuilder};
 
-// ── lock args ─────────────────────────────────────────────────────────────────
-
-/// Total length of the lock script args field
-pub const LOCK_ARGS_LEN: usize = 36;
-pub const LOCK_VERSION: u8 = 0x01;
-pub const LOCK_ALGO_ID: u8 = 0x02; // ML-DSA
-pub const LOCK_PARAM_ID: u8 = 0x02; // ML-DSA-65
-
-// ── MldsaWitness Molecule encoding ───────────────────────────────────────────
+// ── parameter ids ─────────────────────────────────────────────────────────────
 //
-// table MldsaWitness {
-//   version:   Bytes,   // 1 byte
-//   algo_id:   Bytes,   // 1 byte
-//   param_id:  Bytes,   // 1 byte
-//   flags:     Bytes,   // 1 byte
-//   pubkey:    Bytes,   // 1952 bytes
-//   signature: Bytes,   // 3309 bytes
-// }
-//
-// Molecule table layout:
-//   full_size(4) | offset[0..5](4 each) | field_data
-// Each Bytes field: length_prefix(4) + data
+// Chosen to sit immediately after the SPHINCS+ param ids (48..=59) so a future
+// unified ParamId enum can absorb both without renumbering. ML-DSA gets 60..=62,
+// Falcon gets 63..=64.
 
-const N_FIELDS: usize = 6;
-const WIT_HEADER: usize = 4 + N_FIELDS * 4; // 28 bytes
-/// Total size of a serialised MldsaWitness (the lock field content)
-pub const MLDSA_WITNESS_LEN: usize = WIT_HEADER
-    + 1 + 1 + 1 + 1          // four single-byte fields (no length prefix in simple Bytes)
-    + 4 + PUBKEY_LEN          // pubkey Bytes field
-    + 4 + SIG_LEN;            // signature Bytes field
-// = 28 + 4 + 1956 + 3313 = 5305
+/// Post-quantum signature scheme parameter identifiers.
+///
+/// Encoded as a single byte and packed into the lock flag via
+/// `construct_flag` / `destruct_flag`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ParamId {
+    Mldsa44 = 60,
+    Mldsa65 = 61,
+    Mldsa87 = 62,
+}
+
+impl ParamId {
+    pub fn from_u8(v: u8) -> Result<Self, Error> {
+        match v {
+            60 => Ok(ParamId::Mldsa44),
+            61 => Ok(ParamId::Mldsa65),
+            62 => Ok(ParamId::Mldsa87),
+            _ => Err(Error::InvalidParamId),
+        }
+    }
+}
+
+// ── flag packing ──────────────────────────────────────────────────────────────
+
+/// Pack `(param_id, has_signature)` into a single byte.
+///
+/// Layout: `[7..1] = param_id`, `[0] = has_signature`.
+/// Mirrors `ckb-fips205-utils::construct_flag` exactly so an eventual unified
+/// walker can handle both SPHINCS+ and ML-DSA without branching.
+pub fn construct_flag(param_id: ParamId, has_signature: bool) -> u8 {
+    let value = param_id as u8;
+    (value << 1) | if has_signature { 1 } else { 0 }
+}
+
+/// Unpack a flag byte. Returns `Err(InvalidParamId)` for unknown param ids.
+pub fn destruct_flag(flag: u8) -> Result<(ParamId, bool), Error> {
+    let has_signature = flag & 1 != 0;
+    let param_id = ParamId::from_u8(flag >> 1)?;
+    Ok((param_id, has_signature))
+}
+
+// ── personalised blake2b hashers ──────────────────────────────────────────────
+
+/// Blake2b wrapper with domain-separated personalisation. Finalises to 32 bytes.
+pub struct Hasher(Blake2b);
+
+impl Hasher {
+    /// Personalised hasher for script args derivation.
+    /// Personalisation: `b"ckb-mldsa-sct"`.
+    pub fn script_args_hasher() -> Self {
+        Hasher(
+            Blake2bBuilder::new(32)
+                .personal(b"ckb-mldsa-sct")
+                .build(),
+        )
+    }
+
+    /// Personalised hasher for the signing digest. Feed the CighashAll stream
+    /// into this and finalise → the 32-byte message wrapped by
+    /// `build_fips204_final_message`.
+    /// Personalisation: `b"ckb-mldsa-msg"`.
+    pub fn message_hasher() -> Self {
+        Hasher(
+            Blake2bBuilder::new(32)
+                .personal(b"ckb-mldsa-msg")
+                .build(),
+        )
+    }
+
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn hash(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        self.0.finalize(&mut out);
+        out
+    }
+}
 
 // ── domain separator ──────────────────────────────────────────────────────────
 
+/// FIPS-204 context string passed through `build_fips204_final_message`.
 pub const DOMAIN: &[u8] = b"CKB-MLDSA-LOCK";
 
 // ── KDF path ─────────────────────────────────────────────────────────────────
 
-/// HKDF info prefix used for ML-DSA-65 child key derivation.
-/// Full info string per account: `"ckb/quantum-purse/ml-dsa-65/{index}"`.
-pub const KDF_PATH_PREFIX: &str = "ckb/quantum-purse/ml-dsa-65/";
+/// HKDF info prefix for ML-DSA child key derivation.
+/// Full info: `"ckb/quantum-purse/ml-dsa/{variant}/{index}"`.
+pub const KDF_PATH_PREFIX_MLDSA: &str = "ckb/quantum-purse/ml-dsa";
 
-// ── public helpers ────────────────────────────────────────────────────────────
-
-/// Compute the CKB ML-DSA signing message: `blake2b_256("CKB-MLDSA-LOCK" || tx_hash)`.
-pub fn signing_message(tx_hash: &[u8]) -> [u8; 32] {
-    let mut input = Vec::with_capacity(DOMAIN.len() + tx_hash.len());
-    input.extend_from_slice(DOMAIN);
-    input.extend_from_slice(tx_hash);
-    ckb_hash::blake2b_256(input)
+/// Variant suffix used in the full HKDF info string, e.g. `"/65/"`.
+pub fn kdf_variant_suffix(param_id: ParamId) -> &'static str {
+    match param_id {
+        ParamId::Mldsa44 => "/44/",
+        ParamId::Mldsa65 => "/65/",
+        ParamId::Mldsa87 => "/87/",
+    }
 }
 
-/// Derive the 36-byte lock script args from an ML-DSA-65 public key.
-pub fn lock_args_from_pubkey(pubkey: &[u8]) -> [u8; LOCK_ARGS_LEN] {
-    let hash = ckb_hash::blake2b_256(pubkey);
+// ── ML-DSA parameter sizes ────────────────────────────────────────────────────
+//
+// Sourced from FIPS 204 §4 (Table 1). Centralised here so verifying.rs and
+// the on-chain lock don't drift.
+
+/// `(pubkey_len, signature_len, secret_key_len)` for a given ML-DSA variant.
+pub const fn lengths(param_id: ParamId) -> (usize, usize, usize) {
+    match param_id {
+        ParamId::Mldsa44 => (1312, 2420, 2560),
+        ParamId::Mldsa65 => (1952, 3309, 4032),
+        ParamId::Mldsa87 => (2592, 4627, 4896),
+    }
+}
+
+// ── lock args ─────────────────────────────────────────────────────────────────
+
+/// Length of a single-sig v2 lock args field:
+/// `[0x80, 0x01, 0x01, 0x01, flag, blake2b_256(pk)]` = 5 + 32 = 37.
+pub const LOCK_ARGS_LEN: usize = 37;
+
+/// Construct the 37-byte v2 lock args from a pubkey.
+pub fn lock_args(param_id: ParamId, pubkey: &[u8]) -> [u8; LOCK_ARGS_LEN] {
+    let pk_hash = ckb_hash::blake2b_256(pubkey);
     let mut args = [0u8; LOCK_ARGS_LEN];
-    args[0] = LOCK_VERSION;
-    args[1] = LOCK_ALGO_ID;
-    args[2] = LOCK_PARAM_ID;
-    args[3] = 0x00; // reserved
-    args[4..].copy_from_slice(&hash);
+    args[0] = 0x80; // multisig header marker
+    args[1] = 0x01; // require_first_n
+    args[2] = 0x01; // threshold
+    args[3] = 0x01; // pubkey count (single-sig)
+    args[4] = construct_flag(param_id, false);
+    args[5..].copy_from_slice(&pk_hash);
     args
 }
 
-/// Serialize pubkey + signature into a Molecule-encoded MldsaWitness table.
-/// Returns exactly `MLDSA_WITNESS_LEN` (5305) bytes — the content of `WitnessArgs.lock`.
-pub fn serialize_mldsa_witness(pubkey: &[u8; PUBKEY_LEN], sig: &[u8; SIG_LEN]) -> Vec<u8> {
-    let total = MLDSA_WITNESS_LEN;
-    let mut buf = vec![0u8; total];
+// ── errors ────────────────────────────────────────────────────────────────────
 
-    // total_size
-    write_u32_le(&mut buf[0..], total as u32);
-
-    // field offsets (each field starts after the header + preceding fields)
-    let mut off = WIT_HEADER as u32;
-    write_u32_le(&mut buf[4..],  off); off += 1;                          // version (1 B)
-    write_u32_le(&mut buf[8..],  off); off += 1;                          // algo_id (1 B)
-    write_u32_le(&mut buf[12..], off); off += 1;                          // param_id (1 B)
-    write_u32_le(&mut buf[16..], off); off += 1;                          // flags (1 B)
-    write_u32_le(&mut buf[20..], off); off += 4 + PUBKEY_LEN as u32;     // pubkey Bytes
-    write_u32_le(&mut buf[24..], off);                                     // signature Bytes
-
-    let p = &mut buf[WIT_HEADER..];
-    p[0] = LOCK_VERSION;
-    p[1] = LOCK_ALGO_ID;
-    p[2] = LOCK_PARAM_ID;
-    p[3] = 0x00; // flags (reserved)
-
-    let mut cursor = 4;
-    write_u32_le(&mut p[cursor..], PUBKEY_LEN as u32); cursor += 4;
-    p[cursor..cursor + PUBKEY_LEN].copy_from_slice(pubkey);               cursor += PUBKEY_LEN;
-    write_u32_le(&mut p[cursor..], SIG_LEN as u32);   cursor += 4;
-    p[cursor..cursor + SIG_LEN].copy_from_slice(sig);
-
-    buf
+/// Error codes returned by on-chain verifying. Values chosen to sit above the
+/// CKB / ckb-std reserved range.
+#[repr(i8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidParamId = 40,
+    InvalidPubkeyLength = 41,
+    InvalidSignatureLength = 42,
+    InvalidLockLength = 43,
+    InvalidLockArgsLength = 44,
+    PubkeyHashMismatch = 45,
+    SignatureVerifyFailed = 46,
+    ContextTooLong = 47,
 }
 
-#[inline]
-fn write_u32_le(buf: &mut [u8], v: u32) {
-    buf[0] = v as u8;
-    buf[1] = (v >> 8) as u8;
-    buf[2] = (v >> 16) as u8;
-    buf[3] = (v >> 24) as u8;
+impl From<Error> for i8 {
+    fn from(e: Error) -> i8 {
+        e as i8
+    }
 }
 
 #[cfg(test)]
@@ -136,24 +233,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn witness_len_constant_matches_layout() {
-        let pk = [0u8; PUBKEY_LEN];
-        let sig = [0u8; SIG_LEN];
-        let w = serialize_mldsa_witness(&pk, &sig);
-        assert_eq!(w.len(), MLDSA_WITNESS_LEN);
-        // total_size field equals actual length
-        let total = u32::from_le_bytes(w[0..4].try_into().unwrap()) as usize;
-        assert_eq!(total, w.len());
+    fn flag_roundtrip() {
+        for pid in [ParamId::Mldsa44, ParamId::Mldsa65, ParamId::Mldsa87] {
+            let f_no_sig = construct_flag(pid, false);
+            let f_sig = construct_flag(pid, true);
+            assert_eq!(destruct_flag(f_no_sig).unwrap(), (pid, false));
+            assert_eq!(destruct_flag(f_sig).unwrap(), (pid, true));
+        }
     }
 
     #[test]
-    fn lock_args_header() {
-        let pk = [0u8; PUBKEY_LEN];
-        let args = lock_args_from_pubkey(&pk);
-        assert_eq!(args.len(), LOCK_ARGS_LEN);
-        assert_eq!(args[0], LOCK_VERSION);
-        assert_eq!(args[1], LOCK_ALGO_ID);
-        assert_eq!(args[2], LOCK_PARAM_ID);
-        assert_eq!(args[3], 0x00);
+    fn lock_args_layout_is_37_bytes_and_starts_with_multisig_header() {
+        let pk = [0xABu8; 1952];
+        let args = lock_args(ParamId::Mldsa65, &pk);
+        assert_eq!(args.len(), 37);
+        assert_eq!(&args[0..4], &[0x80, 0x01, 0x01, 0x01]);
+        let (pid, has_sig) = destruct_flag(args[4]).unwrap();
+        assert_eq!(pid, ParamId::Mldsa65);
+        assert!(!has_sig);
+    }
+
+    #[test]
+    fn lengths_match_fips204_table_1() {
+        assert_eq!(lengths(ParamId::Mldsa44), (1312, 2420, 2560));
+        assert_eq!(lengths(ParamId::Mldsa65), (1952, 3309, 4032));
+        assert_eq!(lengths(ParamId::Mldsa87), (2592, 4627, 4896));
+    }
+
+    #[test]
+    fn hashers_have_distinct_personalisation() {
+        let mut a = Hasher::script_args_hasher();
+        let mut b = Hasher::message_hasher();
+        a.update(b"same input");
+        b.update(b"same input");
+        assert_ne!(a.hash(), b.hash());
+    }
+
+    #[test]
+    fn domain_separator_is_ckb_mldsa_lock() {
+        assert_eq!(DOMAIN, b"CKB-MLDSA-LOCK");
     }
 }

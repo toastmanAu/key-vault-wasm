@@ -11,6 +11,7 @@ use ckb_fips205_utils::{
     Hasher,
 };
 use ckb_fips204_utils::signing as mldsa_signing;
+use ckb_fips204_utils::ParamId as MldsaParamId;
 use ckb_mock_tx_types::{MockTransaction, ReprMockTransaction};
 use fips205::{
     traits::{KeyGen, SerDes, Signer},
@@ -571,8 +572,9 @@ impl KeyVault {
         let seed = utilities::decrypt(password.as_ref(), payload)?;
 
         let index = Self::get_all_ml_dsa_lock_args().await?.len() as u32;
-        let (_pubkey, lock_args) = mldsa_signing::derive_lock_args(&seed, index)
-            .map_err(|e| JsValue::from_str(&format!("ML-DSA-65 key derivation error: {}", e)))?;
+        let (_pubkey, lock_args) =
+            mldsa_signing::derive_lock_args(&seed, MldsaParamId::Mldsa65, index)
+                .map_err(|e| JsValue::from_str(&format!("ML-DSA-65 key derivation error: {}", e)))?;
 
         let lock_args_hex = encode(lock_args);
         let account = MlDsaAccount {
@@ -620,8 +622,13 @@ impl KeyVault {
         let seed = utilities::decrypt(password.as_ref(), payload)?;
 
         let tx_hash_bytes = tx_hash.to_vec();
-        let witness_bytes = mldsa_signing::sign(&seed, account.index, &tx_hash_bytes)
-            .map_err(|e| JsValue::from_str(&format!("ML-DSA-65 signing error: {}", e)))?;
+        let witness_bytes = mldsa_signing::sign(
+            &seed,
+            MldsaParamId::Mldsa65,
+            account.index,
+            &tx_hash_bytes,
+        )
+        .map_err(|e| JsValue::from_str(&format!("ML-DSA-65 signing error: {}", e)))?;
 
         Ok(Uint8Array::from(witness_bytes.as_slice()))
     }
@@ -659,8 +666,11 @@ impl KeyVault {
 
         let mut results = Vec::with_capacity(count as usize);
         for i in start_index..(start_index + count) {
-            let (_pubkey, lock_args) = mldsa_signing::derive_lock_args(&seed, i)
-                .map_err(|e| JsValue::from_str(&format!("ML-DSA-65 key derivation error: {}", e)))?;
+            let (_pubkey, lock_args) =
+                mldsa_signing::derive_lock_args(&seed, MldsaParamId::Mldsa65, i)
+                    .map_err(|e| {
+                        JsValue::from_str(&format!("ML-DSA-65 key derivation error: {}", e))
+                    })?;
             results.push(encode(lock_args));
         }
         Ok(results)
@@ -697,8 +707,11 @@ impl KeyVault {
 
         let mut results = Vec::with_capacity(count as usize);
         for i in 0..count {
-            let (_pubkey, lock_args) = mldsa_signing::derive_lock_args(&seed, i)
-                .map_err(|e| JsValue::from_str(&format!("ML-DSA-65 key derivation error: {}", e)))?;
+            let (_pubkey, lock_args) =
+                mldsa_signing::derive_lock_args(&seed, MldsaParamId::Mldsa65, i)
+                    .map_err(|e| {
+                        JsValue::from_str(&format!("ML-DSA-65 key derivation error: {}", e))
+                    })?;
             let lock_args_hex = encode(lock_args);
             let account = MlDsaAccount { index: 0, lock_args: lock_args_hex.clone() };
             db::add_ml_dsa_account(account).await.map_err(|e| e.to_jsvalue())?;
