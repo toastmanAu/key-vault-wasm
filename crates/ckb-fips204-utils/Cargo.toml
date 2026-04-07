@@ -2,8 +2,14 @@
 name = "ckb-fips204-utils"
 version = "0.2.0"
 edition = "2021"
-description = "ML-DSA (FIPS 204) utilities for CKB blockchain lock scripts — 44/65/87"
+description = "Post-quantum signature utilities for CKB blockchain lock scripts — ML-DSA (FIPS 204) + Falcon / FN-DSA (FIPS 206 draft)"
 license = "MIT"
+
+# NOTE: the crate name is historical. It started as a FIPS-204-only companion
+# to ckb-fips205-utils. Since v0.2 it also carries Falcon/FN-DSA support
+# behind the optional `falcon` feature. A future v0.3 may rename to
+# `ckb-pq-utils` once the upstream PR lands; for now the name stays to keep
+# the quantumpurse/key-vault-wasm upstream diff small.
 
 [features]
 default = ["std", "verifying", "signing"]
@@ -22,6 +28,14 @@ signing = ["std", "verifying", "hkdf", "sha2", "zeroize"]
 # CKB-VM syscalls. Enables sign/verify round-trip tests without running the
 # signer inside ckb-testtool. std-only (uses std::io::Write).
 host-hashing = ["std", "dep:ckb-types"]
+# Falcon / FN-DSA (FIPS 206 draft) verification. Uses fn-dsa-vrfy 0.3.0 by
+# Thomas Pornin. Adds ParamId::Falcon512 / Falcon1024 and verify match arms.
+# Verify-only — signing lives behind the `falcon-signing` feature which
+# requires host FP (not CKB-VM compatible).
+falcon = ["dep:fn-dsa-vrfy", "dep:fn-dsa-comm"]
+# Host-side Falcon signing for wallets. Requires D extension (double-precision
+# FP) — works on host/wasm32, NOT on CKB-VM or ESP32-P4.
+falcon-signing = ["falcon", "signing", "dep:fn-dsa-sign", "dep:fn-dsa-kgen"]
 
 [dependencies]
 # ckb-hash: select the `ckb-contract` feature explicitly so we get the
@@ -50,3 +64,13 @@ molecule = { version = "0.8", default-features = false, optional = true }
 
 # host-hashing-feature deps
 ckb-types = { version = "1.1.0", optional = true }
+
+# falcon-feature deps — Thomas Pornin's FN-DSA crate family. vrfy is pure
+# integer NTT, #![no_std], no alloc required, confirmed building cleanly for
+# riscv64imac-unknown-none-elf with -C target-feature=-a (see
+# docs/falcon-investigation-2026-04-08.md in ckb-mldsa-lock for the probe
+# report). sign needs hardware D extension — host/wasm32 only.
+fn-dsa-vrfy = { version = "0.3.0", default-features = false, optional = true }
+fn-dsa-comm = { version = "0.3.0", default-features = false, optional = true }
+fn-dsa-sign = { version = "0.3.0", default-features = false, optional = true }
+fn-dsa-kgen = { version = "0.3.0", default-features = false, optional = true }

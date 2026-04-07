@@ -98,6 +98,16 @@ fn derive_keypair_raw(
             let (pk, sk) = ml::KG::keygen_from_seed(&seed);
             (pk.into_bytes().to_vec(), sk.into_bytes().to_vec())
         }
+        // Falcon keygen is not routed through this ML-DSA keypair helper —
+        // it requires hardware FP and lives in `falcon_signing.rs` behind
+        // the `falcon-signing` feature. Reaching here is a caller bug.
+        ParamId::Falcon512 | ParamId::Falcon1024 => {
+            seed.zeroize();
+            return Err(
+                "derive_keypair_raw: Falcon variants must use falcon_signing::derive_keypair_raw instead"
+                    .to_string(),
+            );
+        }
     };
     seed.zeroize();
 
@@ -171,6 +181,16 @@ pub fn sign(
             sk.try_sign_with_seed(&[0u8; 32], &final_msg, &[])
                 .map_err(|e| format!("sign: {:?}", e))?
                 .to_vec()
+        }
+        // Falcon signing lives in `falcon_signing::sign` — it uses a
+        // different message pipeline (no FIPS-204 M' wrapping) and a
+        // different signer crate. `derive_keypair_raw` already errors on
+        // Falcon variants above, so reaching this arm is unreachable in
+        // practice, but the exhaustiveness check still needs the branch.
+        ParamId::Falcon512 | ParamId::Falcon1024 => {
+            return Err(
+                "sign: Falcon variants must use falcon_signing::sign instead".to_string(),
+            );
         }
     };
 

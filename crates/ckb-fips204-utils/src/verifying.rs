@@ -68,6 +68,36 @@ pub fn verify(
             sig_buf.copy_from_slice(signature);
             pk.verify(message, &sig_buf, &[])
         }
+        #[cfg(feature = "falcon")]
+        ParamId::Falcon512 => {
+            use fn_dsa_vrfy::{
+                VerifyingKey as _, VerifyingKey512, DOMAIN_NONE, HASH_ID_RAW,
+            };
+            let vk = VerifyingKey512::decode(public_key)
+                .ok_or(Error::InvalidPubkeyLength)?;
+            // Falcon's verify() uses stack buffers only (small, ~3KB), no
+            // heap allocation. `message` is the already-domain-separated
+            // blake2b digest from `Hasher::falcon_message_hasher`, which is
+            // exactly the shape `HASH_ID_RAW` expects.
+            vk.verify(signature, &DOMAIN_NONE, &HASH_ID_RAW, message)
+        }
+        #[cfg(feature = "falcon")]
+        ParamId::Falcon1024 => {
+            use fn_dsa_vrfy::{
+                VerifyingKey as _, VerifyingKey1024, DOMAIN_NONE, HASH_ID_RAW,
+            };
+            let vk = VerifyingKey1024::decode(public_key)
+                .ok_or(Error::InvalidPubkeyLength)?;
+            vk.verify(signature, &DOMAIN_NONE, &HASH_ID_RAW, message)
+        }
+        // When the `falcon` feature is off, the variants still exist in the
+        // enum (for ParamId::from_u8 / flag round-trips) but hitting them
+        // in the verify path is a build-time contract error — lock scripts
+        // built without `falcon` must never see these param_ids.
+        #[cfg(not(feature = "falcon"))]
+        ParamId::Falcon512 | ParamId::Falcon1024 => {
+            return Err(Error::InvalidParamId);
+        }
     };
 
     if ok {

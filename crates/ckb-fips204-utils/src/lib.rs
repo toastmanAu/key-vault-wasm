@@ -57,6 +57,9 @@ pub mod verifying;
 #[cfg(feature = "signing")]
 pub mod signing;
 
+#[cfg(feature = "falcon-signing")]
+pub mod falcon_signing;
+
 // CighashAll streamer — only meaningful in a CKB VM context. Gated so the
 // `signing` feature build (targeting wasm32 / host) doesn't try to link it.
 #[cfg(feature = "ckb-vm")]
@@ -86,6 +89,10 @@ pub enum ParamId {
     Mldsa44 = 60,
     Mldsa65 = 61,
     Mldsa87 = 62,
+    /// Falcon-512 / FN-DSA logn=9. FIPS 206 (draft). 897-byte pk, 666-byte sig.
+    Falcon512 = 63,
+    /// Falcon-1024 / FN-DSA logn=10. FIPS 206 (draft). 1793-byte pk, 1280-byte sig.
+    Falcon1024 = 64,
 }
 
 impl ParamId {
@@ -94,6 +101,8 @@ impl ParamId {
             60 => Ok(ParamId::Mldsa44),
             61 => Ok(ParamId::Mldsa65),
             62 => Ok(ParamId::Mldsa87),
+            63 => Ok(ParamId::Falcon512),
+            64 => Ok(ParamId::Falcon1024),
             _ => Err(Error::InvalidParamId),
         }
     }
@@ -134,14 +143,38 @@ impl Hasher {
         )
     }
 
-    /// Personalised hasher for the signing digest. Feed the CighashAll stream
-    /// into this and finalise → the 32-byte message wrapped by
+    /// Personalised hasher for the ML-DSA signing digest. Feed the CighashAll
+    /// stream into this and finalise → the 32-byte message wrapped by
     /// `build_fips204_final_message`.
     /// Personalisation: `b"ckb-mldsa-msg"`.
     pub fn message_hasher() -> Self {
         Hasher(
             Blake2bBuilder::new(32)
                 .personal(b"ckb-mldsa-msg")
+                .build(),
+        )
+    }
+
+    /// Personalised hasher for the Falcon / FN-DSA signing digest. Falcon
+    /// does NOT use the FIPS-204 `M'` wrapping — `fn-dsa-vrfy` accepts the
+    /// raw blake2b digest directly with `DOMAIN_NONE + HASH_ID_RAW`. Domain
+    /// separation is provided entirely by this personalisation.
+    /// Personalisation: `b"ckb-falcon-msg"`.
+    pub fn falcon_message_hasher() -> Self {
+        Hasher(
+            Blake2bBuilder::new(32)
+                .personal(b"ckb-falcon-msg")
+                .build(),
+        )
+    }
+
+    /// Personalised hasher for Falcon / FN-DSA script args (pubkey hash).
+    /// Mirrors `script_args_hasher` but with a Falcon domain.
+    /// Personalisation: `b"ckb-falcon-sct"`.
+    pub fn falcon_script_args_hasher() -> Self {
+        Hasher(
+            Blake2bBuilder::new(32)
+                .personal(b"ckb-falcon-sct")
                 .build(),
         )
     }
@@ -193,13 +226,26 @@ pub const DOMAIN: &[u8] = b"CKB-MLDSA-LOCK";
 /// Full info: `"ckb/quantum-purse/ml-dsa/{variant}/{index}"`.
 pub const KDF_PATH_PREFIX_MLDSA: &str = "ckb/quantum-purse/ml-dsa";
 
+/// HKDF info prefix for Falcon / FN-DSA child key derivation.
+/// Full info: `"ckb/quantum-purse/fn-dsa/{variant}/{index}"`.
+pub const KDF_PATH_PREFIX_FALCON: &str = "ckb/quantum-purse/fn-dsa";
+
 /// Variant suffix used in the full HKDF info string, e.g. `"/65/"`.
+/// For Falcon the suffix is `/512/` or `/1024/`.
 pub fn kdf_variant_suffix(param_id: ParamId) -> &'static str {
     match param_id {
         ParamId::Mldsa44 => "/44/",
         ParamId::Mldsa65 => "/65/",
         ParamId::Mldsa87 => "/87/",
+        ParamId::Falcon512 => "/512/",
+        ParamId::Falcon1024 => "/1024/",
     }
+}
+
+/// Returns true for Falcon variants. Used by the signer to pick the right
+/// HKDF path prefix (`KDF_PATH_PREFIX_FALCON` vs `KDF_PATH_PREFIX_MLDSA`).
+pub fn is_falcon(param_id: ParamId) -> bool {
+    matches!(param_id, ParamId::Falcon512 | ParamId::Falcon1024)
 }
 
 // ── ML-DSA parameter sizes ────────────────────────────────────────────────────
@@ -207,12 +253,20 @@ pub fn kdf_variant_suffix(param_id: ParamId) -> &'static str {
 // Sourced from FIPS 204 §4 (Table 1). Centralised here so verifying.rs and
 // the on-chain lock don't drift.
 
-/// `(pubkey_len, signature_len, secret_key_len)` for a given ML-DSA variant.
+/// `(pubkey_len, signature_len, secret_key_len)` for a given variant.
+///
+/// Sources:
+/// - ML-DSA: FIPS 204 §4 Table 1
+/// - Falcon: FIPS 206 (draft) / fn-dsa v0.3.0 README. `sk` sizes are the raw
+///   seed-derived packed form returned by `fn-dsa-sign`; they are 1281 / 2305
+///   per the draft spec.
 pub const fn lengths(param_id: ParamId) -> (usize, usize, usize) {
     match param_id {
         ParamId::Mldsa44 => (1312, 2420, 2560),
         ParamId::Mldsa65 => (1952, 3309, 4032),
         ParamId::Mldsa87 => (2592, 4627, 4896),
+        ParamId::Falcon512 => (897, 666, 1281),
+        ParamId::Falcon1024 => (1793, 1280, 2305),
     }
 }
 
@@ -224,15 +278,24 @@ pub const LOCK_ARGS_LEN: usize = 37;
 
 /// Construct the 37-byte v2 lock args from a pubkey.
 ///
-/// The pubkey is hashed with the domain-separated
-/// [`Hasher::script_args_hasher`] (personalisation `b"ckb-mldsa-sct"`) — NOT
-/// with the default CKB personal. The on-chain lock script re-computes the
-/// same hash during verification, so any divergence between signer-side
-/// `lock_args()` and on-chain `Hasher::script_args_hasher()` would be
-/// silently observed as a [`Error::PubkeyHashMismatch`] at spend time.
+/// The pubkey is hashed with a domain-separated blake2b:
+/// - For ML-DSA variants: `Hasher::script_args_hasher` (personalisation
+///   `b"ckb-mldsa-sct"`)
+/// - For Falcon variants: `Hasher::falcon_script_args_hasher`
+///   (personalisation `b"ckb-falcon-sct"`)
+///
+/// The on-chain lock script must re-compute the same hash during
+/// verification — any divergence between signer-side `lock_args()` and the
+/// on-chain hasher would silently surface as a
+/// [`Error::PubkeyHashMismatch`] at spend time (exactly the bug we caught
+/// during session 3 of the ML-DSA implementation).
 pub fn lock_args(param_id: ParamId, pubkey: &[u8]) -> [u8; LOCK_ARGS_LEN] {
     let pk_hash = {
-        let mut h = Hasher::script_args_hasher();
+        let mut h = if is_falcon(param_id) {
+            Hasher::falcon_script_args_hasher()
+        } else {
+            Hasher::script_args_hasher()
+        };
         h.update(pubkey);
         h.hash()
     };
